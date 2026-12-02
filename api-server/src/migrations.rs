@@ -112,7 +112,27 @@ CREATE TABLE sessions (
 CREATE INDEX sessions_expiry ON sessions(expires_at);
 ";
 
-const MIGRATIONS: &[&str] = &[BASELINE, METADATA, ENGINE, NOSTR, SESSIONS];
+const PASSWORD: &str = "
+CREATE TABLE password_auth (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+ hash TEXT NOT NULL,
+ updated_at INTEGER NOT NULL
+);
+";
+
+const SESSION_METHOD: &str = "
+ALTER TABLE sessions ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'passkey';
+";
+
+const MIGRATIONS: &[&str] = &[
+    BASELINE,
+    METADATA,
+    ENGINE,
+    NOSTR,
+    SESSIONS,
+    PASSWORD,
+    SESSION_METHOD,
+];
 
 pub(crate) fn register_functions(connection: &Connection) -> Result<(), JournalError> {
     connection.create_scalar_function(

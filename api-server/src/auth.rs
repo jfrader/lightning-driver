@@ -1,8 +1,12 @@
 use crate::journal::{Journal, JournalError};
+use argon2::{
+    password_hash::{PasswordHash, PasswordVerifier},
+    Argon2,
+};
 use chrono::{DateTime, Duration, Utc};
 use lightning_client::{
     model::{NodeBinding, Operation, OperationState, ReauthMode},
-    settings::{ApiSettings, Limits, ReauthPolicy},
+    settings::{ApiSettings, AuthMethod, Limits, ReauthPolicy},
 };
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -105,7 +109,8 @@ impl From<JournalError> for AuthError {
 #[derive(Clone)]
 pub struct AuthManager {
     public_origin: url::Url,
-    webauthn: Arc<Webauthn>,
+    webauthn: Option<Arc<Webauthn>>,
+    methods: Arc<Vec<AuthMethod>>,
     journal: Journal,
     sessions: SessionStore,
     session_gate: Arc<Mutex<()>>,
@@ -205,6 +210,7 @@ impl Drop for VerificationGuard {
 #[derive(Clone)]
 pub struct Context {
     pub nostr_pubkey: Option<String>,
+    pub auth_method: Option<AuthMethod>,
     key: [u8; 32],
     id: Uuid,
     csrf: Zeroizing<String>,
@@ -373,14 +379,21 @@ impl AuthManager {
     }
 
     pub fn new(settings: &ApiSettings, journal: Journal) -> Result<Self, AuthError> {
-        let webauthn = WebauthnBuilder::new(&settings.rp_id, &settings.public_origin)
-            .map_err(|_| AuthError::Authentication)?
-            .rp_name("Lightning node manager")
-            .build()
-            .map_err(|_| AuthError::Authentication)?;
+        let webauthn = if settings.auth_methods.contains(&AuthMethod::Passkey) {
+            Some(Arc::new(
+                WebauthnBuilder::new(&settings.rp_id, &settings.public_origin)
+                    .map_err(|_| AuthError::Authentication)?
+                    .rp_name("Lightning node manager")
+                    .build()
+                    .map_err(|_| AuthError::Authentication)?,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             public_origin: settings.public_origin.clone(),
-            webauthn: Arc::new(webauthn),
+            webauthn,
+            methods: Arc::new(settings.auth_methods.clone()),
             sessions: SessionStore::new(journal.path()),
             session_gate: Arc::new(Mutex::new(())),
             journal,
@@ -461,7 +474,24 @@ impl AuthManager {
         authenticated: bool,
         identity: ClientIdentity,
     ) -> Result<NewContext, AuthError> {
-        let new = self.build_context(now, generation, authenticated, identity);
+        self.create_context_with_method(
+            now,
+            generation,
+            authenticated,
+            identity,
+            authenticated.then_some(AuthMethod::Passkey),
+        )
+    }
+
+    fn create_context_with_method(
+        &self,
+        now: DateTime<Utc>,
+        generation: i64,
+        authenticated: bool,
+        identity: ClientIdentity,
+        auth_method: Option<AuthMethod>,
+    ) -> Result<NewContext, AuthError> {
+        let new = self.build_context(now, generation, authenticated, identity, auth_method);
         let _gate = self.session_gate.lock().map_err(|_| AuthError::Storage)?;
         {
             let mut memory = self.memory.lock().map_err(|_| AuthError::Storage)?;
@@ -506,6 +536,7 @@ impl AuthManager {
         generation: i64,
         authenticated: bool,
         identity: ClientIdentity,
+        auth_method: Option<AuthMethod>,
     ) -> NewContext {
         let cookie = random_token();
         let csrf = random_token();
@@ -518,6 +549,7 @@ impl AuthManager {
             }));
         let context = Context {
             nostr_pubkey: None,
+            auth_method,
             key,
             id: Uuid::new_v4(),
             csrf,
@@ -608,11 +640,7 @@ impl AuthManager {
 
     pub fn session(&self, context: &Context) -> Result<SessionView, AuthError> {
         Ok(SessionView {
-            auth_method: if context.nostr_pubkey.is_some() {
-                "nostr"
-            } else {
-                "passkey"
-            },
+            auth_method: context.auth_method.ok_or(AuthError::Session)?.as_str(),
             nostr_pubkey: context.nostr_pubkey.clone(),
             authenticated: true,
             csrf_token: context.csrf.to_string(),
@@ -697,12 +725,82 @@ impl AuthManager {
         Ok(())
     }
 
+    pub fn allows(&self, method: AuthMethod) -> bool {
+        self.methods.contains(&method)
+    }
+
+    pub fn passkey_enabled(&self) -> bool {
+        self.allows(AuthMethod::Passkey)
+    }
+
+    pub fn nostr_enabled(&self) -> bool {
+        self.allows(AuthMethod::Nostr)
+    }
+
+    pub fn password_enabled(&self) -> bool {
+        self.allows(AuthMethod::Password)
+    }
+
     pub async fn login_available(&self) -> Result<bool, AuthError> {
-        Ok(self.passkey_login_available().await? || self.nostr_login_available().await?)
+        Ok(self.passkey_login_available().await?
+            || self.nostr_login_available().await?
+            || self.password_login_available().await?)
     }
 
     pub async fn passkey_login_available(&self) -> Result<bool, AuthError> {
-        Ok(!self.passkeys().await?.is_empty())
+        Ok(self.passkey_enabled() && !self.passkeys().await?.is_empty())
+    }
+
+    pub async fn password_login_available(&self) -> Result<bool, AuthError> {
+        if !self.password_enabled() {
+            return Ok(false);
+        }
+        Ok(self
+            .journal
+            .password_hash()
+            .await
+            .map_err(|_| AuthError::Storage)?
+            .is_some())
+    }
+
+    pub async fn password_login(
+        &self,
+        context: &Context,
+        password: Zeroizing<String>,
+        now: DateTime<Utc>,
+    ) -> Result<NewContext, AuthError> {
+        let mut attempt = crate::observability::AuthAttempt::new(
+            crate::observability::Method::Password,
+            crate::observability::AuthAction::SignIn,
+        );
+        let result = async {
+            if !self.password_enabled() {
+                return Err(AuthError::Authentication);
+            }
+            let hash = self
+                .journal
+                .password_hash()
+                .await
+                .map_err(|_| AuthError::Storage)?
+                .ok_or(AuthError::Authentication)?;
+            let parsed = PasswordHash::new(&hash).map_err(|_| AuthError::Storage)?;
+            Argon2::default()
+                .verify_password(password.as_bytes(), &parsed)
+                .map_err(|_| AuthError::Authentication)?;
+            self.revoke_context(context)?;
+            self.create_context_with_method(
+                now,
+                context.generation,
+                true,
+                context.identity,
+                Some(AuthMethod::Password),
+            )
+        }
+        .await;
+        if result.is_ok() {
+            attempt.success();
+        }
+        result
     }
 
     pub async fn start_login(
@@ -710,12 +808,15 @@ impl AuthManager {
         context: &Context,
         now: DateTime<Utc>,
     ) -> Result<AuthenticationChallenge, AuthError> {
+        if !self.passkey_enabled() {
+            return Err(AuthError::Authentication);
+        }
         if context.last_authenticated_at.is_some() {
             return Err(AuthError::Session);
         }
         let passkeys = self.passkeys().await?;
-        let (options, state) = self
-            .webauthn
+        let webauthn = self.webauthn.as_ref().ok_or(AuthError::Authentication)?;
+        let (options, state) = webauthn
             .start_passkey_authentication(&passkeys)
             .map_err(|_| AuthError::Authentication)?;
         let (challenge_id, expires_at) =
@@ -733,6 +834,9 @@ impl AuthManager {
         finish: AuthenticationFinish,
         now: DateTime<Utc>,
     ) -> Result<NewContext, AuthError> {
+        if !self.passkey_enabled() {
+            return Err(AuthError::Authentication);
+        }
         let mut attempt = crate::observability::AuthAttempt::new(
             crate::observability::Method::Passkey,
             crate::observability::AuthAction::SignIn,
@@ -746,7 +850,13 @@ impl AuthManager {
             self.verify_authentication(finish.credential, state, ceremony.generation)
                 .await?;
             self.revoke_context(context)?;
-            self.create_context(now, ceremony.generation, true, context.identity)
+            self.create_context_with_method(
+                now,
+                ceremony.generation,
+                true,
+                context.identity,
+                Some(AuthMethod::Passkey),
+            )
         }
         .await;
         if result.is_ok() {
@@ -762,6 +872,9 @@ impl AuthManager {
         now: DateTime<Utc>,
     ) -> Result<RegistrationChallenge, AuthError> {
         let result = async {
+            if !self.passkey_enabled() {
+                return Err(AuthError::Authentication);
+            }
             if context.last_authenticated_at.is_some() {
                 return Err(AuthError::Session);
             }
@@ -785,8 +898,8 @@ impl AuthManager {
                 .map(|passkey| passkey.cred_id().clone())
                 .collect();
             let operator = self.journal.authentication().await?.0;
-            let (options, state) = self
-                .webauthn
+            let webauthn = self.webauthn.as_ref().ok_or(AuthError::Authentication)?;
+            let (options, state) = webauthn
                 .start_passkey_registration(operator, "operator", "Operator", Some(exclude))
                 .map_err(|_| AuthError::Authentication)?;
             let (challenge_id, expires_at) =
@@ -815,6 +928,9 @@ impl AuthManager {
         finish: RegistrationFinish,
         now: DateTime<Utc>,
     ) -> Result<NewContext, AuthError> {
+        if !self.passkey_enabled() {
+            return Err(AuthError::Authentication);
+        }
         let mut attempt = crate::observability::AuthAttempt::new(
             crate::observability::Method::Passkey,
             crate::observability::AuthAction::Enroll,
@@ -831,7 +947,7 @@ impl AuthManager {
                 .acquire_owned()
                 .await
                 .map_err(|_| AuthError::Storage)?;
-            let webauthn = self.webauthn.clone();
+            let webauthn = self.webauthn.clone().ok_or(AuthError::Authentication)?;
             let (passkey, _permit) = tokio::task::spawn_blocking(move || {
                 let result = webauthn
                     .finish_passkey_registration(&finish.credential, &state)
@@ -842,7 +958,13 @@ impl AuthManager {
             .map_err(|_| AuthError::Authentication)??;
             self.register_passkey(passkey, ceremony.generation).await?;
             self.revoke_context(context)?;
-            self.create_context(now, ceremony.generation, true, context.identity)
+            self.create_context_with_method(
+                now,
+                ceremony.generation,
+                true,
+                context.identity,
+                Some(AuthMethod::Passkey),
+            )
         }
         .await;
         if result.is_ok() {
@@ -882,8 +1004,11 @@ impl AuthManager {
                 authorization: self.issue_grant(context, operation, now)?,
             });
         }
-        let (options, state) = self
-            .webauthn
+        if !self.passkey_enabled() {
+            return Err(AuthError::Authentication);
+        }
+        let webauthn = self.webauthn.as_ref().ok_or(AuthError::Authentication)?;
+        let (options, state) = webauthn
             .start_passkey_authentication(&self.passkeys().await?)
             .map_err(|_| AuthError::Authentication)?;
         let (challenge_id, expires_at) = self.insert_ceremony(
@@ -1129,6 +1254,9 @@ impl AuthManager {
     }
 
     async fn register_passkey(&self, passkey: Passkey, generation: i64) -> Result<(), AuthError> {
+        if !self.passkey_enabled() {
+            return Err(AuthError::Authentication);
+        }
         self.journal
             .run(move |connection| {
                 let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1224,7 +1352,7 @@ impl AuthManager {
             .acquire_owned()
             .await
             .map_err(|_| AuthError::Storage)?;
-        let webauthn = self.webauthn.clone();
+        let webauthn = self.webauthn.clone().ok_or(AuthError::Authentication)?;
         let (result, _permit) = tokio::task::spawn_blocking(move || {
             let result = webauthn
                 .finish_passkey_authentication(&credential, &state)
@@ -1377,7 +1505,9 @@ mod tests {
     async fn active_sessions_use_live_idle_expiry_and_exclude_expired_and_other_generations() {
         let (_directory, manager, settings) = manager(ReauthMode::EveryOperation).await;
         let now = fixed_now();
-        let caller = manager.create_context(now, 0, true, identity()).unwrap();
+        let caller = manager
+            .create_context_with_method(now, 0, true, identity(), Some(AuthMethod::Nostr))
+            .unwrap();
         let idle = manager.create_context(now, 0, true, identity()).unwrap();
         let absolute = manager.create_context(now, 0, true, identity()).unwrap();
         let previous = manager.create_context(now, 0, true, identity()).unwrap();
@@ -1776,6 +1906,8 @@ mod tests {
         };
         let result = manager
             .webauthn
+            .as_ref()
+            .unwrap()
             .finish_passkey_authentication(&credential, &state)
             .unwrap();
         manager.revoke(&anonymous.context).unwrap();
@@ -2078,6 +2210,8 @@ mod tests {
         let operator = manager.journal.authentication().await.unwrap().0;
         let (options, state) = manager
             .webauthn
+            .as_ref()
+            .unwrap()
             .start_passkey_registration(operator, "operator", "Operator", None)
             .unwrap();
         let mut extra = WebauthnAuthenticator::new(SoftPasskey::new(true));
@@ -2086,6 +2220,8 @@ mod tests {
             .unwrap();
         let passkey = manager
             .webauthn
+            .as_ref()
+            .unwrap()
             .finish_passkey_registration(&response, &state)
             .unwrap();
         let before = serde_json::to_value(manager.passkeys().await.unwrap()).unwrap();
@@ -2108,6 +2244,13 @@ mod tests {
     }
 
     async fn manager(mode: ReauthMode) -> (tempfile::TempDir, AuthManager, ApiSettings) {
+        manager_with(mode, lightning_client::settings::default_auth_methods()).await
+    }
+
+    async fn manager_with(
+        mode: ReauthMode,
+        auth_methods: Vec<AuthMethod>,
+    ) -> (tempfile::TempDir, AuthManager, ApiSettings) {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -2120,6 +2263,8 @@ mod tests {
             database: directory.path().join("auth.sqlite"),
             invoice_key_file: directory.path().join("unused.key"),
             allow_insecure_loopback: false,
+            allow_insecure_http: false,
+            auth_methods,
             client_identity: Default::default(),
             reauth: ReauthPolicy {
                 mode,
@@ -2134,6 +2279,91 @@ mod tests {
         let journal = Journal::open(settings.database.clone()).await.unwrap();
         let manager = AuthManager::new(&settings, journal).unwrap();
         (directory, manager, settings)
+    }
+
+    #[tokio::test]
+    async fn password_login_creates_a_session_and_rejects_a_wrong_password() {
+        use argon2::{
+            password_hash::{PasswordHasher, SaltString},
+            Argon2,
+        };
+        let (_directory, manager, _settings) =
+            manager_with(ReauthMode::EveryOperation, vec![AuthMethod::Password]).await;
+        let salt = SaltString::generate(&mut rand::rngs::OsRng);
+        let hash = Argon2::default()
+            .hash_password(b"correct horse battery", &salt)
+            .unwrap()
+            .to_string();
+        manager
+            .journal
+            .set_password_hash(hash, Utc::now())
+            .await
+            .unwrap();
+        assert!(manager.password_login_available().await.unwrap());
+        let guest = manager.anonymous(identity(), Utc::now()).await.unwrap();
+        assert!(matches!(
+            manager
+                .password_login(&guest.context, Zeroizing::new("wrong".into()), Utc::now())
+                .await,
+            Err(AuthError::Authentication)
+        ));
+        let session = manager
+            .password_login(
+                &guest.context,
+                Zeroizing::new("correct horse battery".into()),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        assert!(session.context.last_authenticated_at.is_some());
+        assert_eq!(
+            manager.session(&session.context).unwrap().auth_method,
+            "password"
+        );
+        assert_eq!(
+            manager
+                .active_sessions(&session.context, Utc::now())
+                .unwrap()[0]
+                .method,
+            "password"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_methods_policy_hides_and_rejects_disabled_methods() {
+        let (_directory, password_manager, _settings) =
+            manager_with(ReauthMode::EveryOperation, vec![AuthMethod::Password]).await;
+        assert!(!password_manager.passkey_enabled());
+        assert!(!password_manager.nostr_enabled());
+        assert!(!password_manager.passkey_login_available().await.unwrap());
+        assert!(!password_manager.nostr_login_available().await.unwrap());
+        let guest = password_manager
+            .anonymous(identity(), Utc::now())
+            .await
+            .unwrap();
+        assert!(matches!(
+            password_manager
+                .start_login(&guest.context, Utc::now())
+                .await,
+            Err(AuthError::Authentication)
+        ));
+        let (_directory, passkey_manager, _settings) = manager(ReauthMode::EveryOperation).await;
+        assert!(passkey_manager.passkey_enabled());
+        assert!(!passkey_manager.password_enabled());
+        let guest = passkey_manager
+            .anonymous(identity(), Utc::now())
+            .await
+            .unwrap();
+        assert!(matches!(
+            passkey_manager
+                .password_login(
+                    &guest.context,
+                    Zeroizing::new("irrelevant".into()),
+                    Utc::now()
+                )
+                .await,
+            Err(AuthError::Authentication)
+        ));
     }
 
     async fn enroll(

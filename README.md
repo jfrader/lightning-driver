@@ -10,7 +10,7 @@ The API contract is [`api-server/openapi.json`](api-server/openapi.json); the UI
 
 ## What it does
 
-- Sign in with a passkey (WebAuthn). You can link a Nostr key (NIP-07). Enrollment tokens are printed
+- Sign in with a passkey (WebAuthn), a Nostr key (NIP-07), or an operator password. Enrollment tokens are printed
   on the host and work once.
 - Read balances, invoices, payments, peers, channels, transactions and fee estimates, plus node
   info, Bitcoin Core chain/mempool/peers and LND watchtower state.
@@ -202,6 +202,36 @@ LND reads need `info:read`, `invoices:read`, `peers:read`, `offchain:read` and `
 mutation is preflighted with `CheckMacaroonPermissions`, so the macaroon also needs `macaroon:read`,
 plus `invoices:write`, `offchain:write`, `peers:write` or `onchain:write` for the operations in use.
 CLN runes are checked with `checkrune` before dispatch.
+
+## Password sign-in and plain HTTP LAN
+
+Password authentication is a first-class method. Set or replace the Argon2id hash from the host:
+
+```sh
+sudo -u lightning-driver-api /path/to/api-server auth set-password --config /path/to/state/config.toml
+```
+
+The command prompts twice, requires at least 12 bytes, stores only the hash in the journal, and works
+while the API is serving. It does not revoke existing sessions; use `auth recovery` for that.
+
+`api.auth_methods` selects the enabled methods (`passkey`, `nostr`, `password`; default passkey and
+Nostr). A deployment that only wants passwords sets `auth_methods = ["password"]`; the bootstrap then
+advertises only that method and the passkey/Nostr endpoints reject.
+
+A plain HTTP origin on a trusted LAN is an explicit opt-in:
+
+```toml
+[api]
+bind = "127.0.0.1:8080"
+public_origin = "http://10.10.2.100:4400"
+rp_id = "10.10.2.100"
+allow_insecure_http = true
+auth_methods = ["password"]
+```
+
+The API still binds loopback; the UI proxy on the same host serves the LAN address. Session cookies
+drop the `__Host-` prefix and `Secure` in this mode. WebAuthn requires a secure context, so passkeys
+cannot be enabled with a non-loopback HTTP origin. Never expose this origin to the internet.
 
 ## Enrollment and recovery
 

@@ -36,6 +36,8 @@ impl Fixture {
                 database: harness.directory().join("watchtower.sqlite"),
                 invoice_key_file: harness.directory().join("invoice.key"),
                 allow_insecure_loopback: false,
+                allow_insecure_http: false,
+                auth_methods: lightning_client::settings::default_auth_methods(),
                 client_identity: Default::default(),
                 reauth: Default::default(),
                 limits: Limits {

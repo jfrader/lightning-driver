@@ -109,10 +109,11 @@ impl SessionStore {
             ClientIdentity::Forwarded(ip) => ("forwarded", ip),
         };
         connection.execute(
-            "INSERT INTO sessions(key,context_id,csrf,generation,identity_kind,identity_ip,nostr_pubkey,created_at,expires_at,idle_expires_at,last_authenticated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT INTO sessions(key,context_id,csrf,generation,identity_kind,identity_ip,nostr_pubkey,created_at,expires_at,idle_expires_at,last_authenticated_at,auth_method) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![context.key.as_slice(), context.id.to_string(), context.csrf.as_str(), context.generation,
                 kind, ip.to_string(), context.nostr_pubkey, context.created_at.timestamp(), context.expires_at.timestamp(),
-                context.idle_expires_at.timestamp(), context.last_authenticated_at.ok_or(AuthError::Session)?.timestamp()],
+                context.idle_expires_at.timestamp(), context.last_authenticated_at.ok_or(AuthError::Session)?.timestamp(),
+                context.auth_method.ok_or(AuthError::Session)?.as_str()],
         ).map_err(|_| AuthError::Storage)?;
         Ok(())
     }
@@ -136,7 +137,7 @@ impl SessionStore {
     pub(super) fn load(&self, key: &[u8; 32]) -> Result<Option<Context>, AuthError> {
         let connection = self.connection()?;
         connection.query_row(
-            "SELECT context_id,csrf,generation,identity_kind,identity_ip,nostr_pubkey,created_at,expires_at,idle_expires_at,last_authenticated_at FROM sessions WHERE key=?1",
+            "SELECT context_id,csrf,generation,identity_kind,identity_ip,nostr_pubkey,created_at,expires_at,idle_expires_at,last_authenticated_at,auth_method FROM sessions WHERE key=?1",
             [key.as_slice()],
             |row| {
                 // SQL failures and malformed authority are deliberately distinct.
@@ -150,6 +151,7 @@ impl SessionStore {
                 let expires: i64 = row.get(7)?;
                 let idle: i64 = row.get(8)?;
                 let last: i64 = row.get(9)?;
+                let method: String = row.get(10)?;
                 Ok((|| {
                     let token = |value: &str| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
                     if generation < 0 || !token(&csrf)
@@ -168,6 +170,10 @@ impl SessionStore {
                     Ok(Context {
                         key: *key, id: Uuid::parse_str(&id).map_err(|_| AuthError::Session)?,
                         csrf: Zeroizing::new(csrf), generation, identity, nostr_pubkey,
+                        auth_method: Some(
+                            lightning_client::settings::AuthMethod::from_db(&method)
+                                .ok_or(AuthError::Session)?,
+                        ),
                         created_at: time(created)?, expires_at: time(expires)?, idle_expires_at: time(idle)?,
                         last_authenticated_at: Some(time(last)?),
                     })
@@ -195,7 +201,7 @@ impl SessionStore {
     ) -> Result<Vec<ActiveSession>, AuthError> {
         let connection = self.connection()?;
         let mut statement = connection.prepare(
-            "SELECT context_id,created_at,expires_at,idle_expires_at,last_authenticated_at,nostr_pubkey FROM sessions WHERE generation=?1 AND expires_at>?2 ORDER BY created_at DESC,context_id DESC",
+            "SELECT context_id,created_at,expires_at,idle_expires_at,last_authenticated_at,nostr_pubkey,auth_method FROM sessions WHERE generation=?1 AND expires_at>?2 ORDER BY created_at DESC,context_id DESC",
         ).map_err(|_| AuthError::Storage)?;
         let rows = statement
             .query_map(params![generation, now.timestamp()], |row| {
@@ -206,13 +212,14 @@ impl SessionStore {
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             })
             .map_err(|_| AuthError::Storage)?;
         let time = |value| DateTime::from_timestamp(value, 0).ok_or(AuthError::Storage);
         let mut sessions = Vec::new();
         for row in rows {
-            let (id, created, expires, idle, last, nostr_pubkey) =
+            let (id, created, expires, idle, last, nostr_pubkey, auth_method) =
                 row.map_err(|_| AuthError::Storage)?;
             let id = Uuid::parse_str(&id).map_err(|_| AuthError::Storage)?;
             // Idle writes are coalesced; cached authority can be newer than the row.
@@ -226,11 +233,9 @@ impl SessionStore {
                 expires_at: time(expires)?,
                 idle_expires_at,
                 last_authenticated_at: time(last)?,
-                method: if nostr_pubkey.is_some() {
-                    "nostr"
-                } else {
-                    "passkey"
-                },
+                method: lightning_client::settings::AuthMethod::from_db(&auth_method)
+                    .ok_or(AuthError::Storage)?
+                    .as_str(),
                 nostr_pubkey,
                 current: id == current,
             });

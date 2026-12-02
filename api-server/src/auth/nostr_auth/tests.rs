@@ -194,6 +194,8 @@ async fn consumption_racing_a_successful_preflight_is_rechecked_in_the_transacti
 fn registration_state(manager: &AuthManager) -> PasskeyRegistration {
     manager
         .webauthn
+        .as_ref()
+        .unwrap()
         .start_passkey_registration(Uuid::new_v4(), "operator", "Operator", None)
         .unwrap()
         .1
@@ -318,6 +320,8 @@ async fn setup() -> (tempfile::TempDir, AuthManager, DateTime<Utc>) {
         database: dir.path().join("auth.sqlite"),
         invoice_key_file: dir.path().join("key"),
         allow_insecure_loopback: false,
+        allow_insecure_http: false,
+        auth_methods: lightning_client::settings::default_auth_methods(),
         client_identity: Default::default(),
         reauth: Default::default(),
         limits: Default::default(),

@@ -9,6 +9,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Password authentication as a first-class sign-in method (Argon2id hash in the
+  journal, `auth set-password` host command, `POST /api/v1/auth/password`, and
+  the session's `auth_method`). `api.auth_methods` selects the enabled methods,
+  including password-only deployments.
+- `api.allow_insecure_http` for an explicit plain HTTP LAN origin behind the
+  same-host UI proxy; cookies drop the `__Host-` prefix and `Secure` in that
+  mode, and passkey login is rejected because WebAuthn requires a secure
+  context.
 - Docker installation with persistent state and optional Caddy HTTPS, plus a
   copyable single-service systemd unit for hosts without Docker.
 
