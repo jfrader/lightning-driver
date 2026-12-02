@@ -149,6 +149,7 @@ impl ClnAdapter {
             ReadQuery::Transactions => ReadResult::Transactions(reads::transactions(
                 &self.call(Rpc::ListTransactions, json!({})).await?,
                 self.max_items,
+                info.status.block_height.map(|height| height.get()),
             )?),
             ReadQuery::Fees => {
                 let value = self.call(Rpc::FeeRates, json!({"style":"perkb"})).await?;
@@ -428,7 +429,7 @@ impl ClnAdapter {
             OperationKind::SendOnchain => {
                 let Some(txid) = &r.txid else { return Ok(None) };
                 let value = self.call(Rpc::ListTransactions, json!({})).await?;
-                let transactions = reads::transactions(&value, self.max_items)?;
+                let transactions = reads::transactions(&value, self.max_items, None)?;
                 let _exact = transactions.items.iter().find(|tx| &tx.txid == txid);
                 Ok(None)
             }

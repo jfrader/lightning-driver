@@ -9,6 +9,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- CLN on-chain transactions report confirmations when the transaction block
+  height and the CLN-observed tip reconcile (`tip - height + 1`; height zero
+  reports zero). Wallet net, direction, fee and time remain not reported
+  because `listtransactions` does not expose them.
 - Password authentication as a first-class sign-in method (Argon2id hash in the
   journal, `auth set-password` host command, `POST /api/v1/auth/password`, and
   the session's `auth_method`). `api.auth_methods` selects the enabled methods,
