@@ -15,6 +15,7 @@ use uuid::Uuid;
 pub(crate) enum Method {
     Passkey,
     Nostr,
+    Password,
 }
 
 #[derive(Clone, Copy, Serialize)]

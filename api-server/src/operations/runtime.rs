@@ -400,6 +400,8 @@ mod tests {
                 database: directory.path().join("journal.sqlite"),
                 invoice_key_file: directory.path().join("invoice.key"),
                 allow_insecure_loopback: false,
+                allow_insecure_http: false,
+                auth_methods: lightning_client::settings::default_auth_methods(),
                 client_identity: Default::default(),
                 reauth: Default::default(),
                 limits: lightning_client::settings::Limits {

@@ -29,6 +29,37 @@ pub struct Settings {
     pub nodes: Vec<NodeSettings>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    Passkey,
+    Nostr,
+    Password,
+}
+
+pub fn default_auth_methods() -> Vec<AuthMethod> {
+    vec![AuthMethod::Passkey, AuthMethod::Nostr]
+}
+
+impl AuthMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passkey => "passkey",
+            Self::Nostr => "nostr",
+            Self::Password => "password",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "passkey" => Some(Self::Passkey),
+            "nostr" => Some(Self::Nostr),
+            "password" => Some(Self::Password),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiSettings {
@@ -39,6 +70,12 @@ pub struct ApiSettings {
     pub invoice_key_file: PathBuf,
     #[serde(default)]
     pub allow_insecure_loopback: bool,
+    /// Allow a plaintext HTTP public origin on a non-loopback address. The API listener still
+    /// binds loopback; a same-host TLS terminator or reverse proxy is required in front of it.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    #[serde(default = "default_auth_methods")]
+    pub auth_methods: Vec<AuthMethod>,
     #[serde(default)]
     pub client_identity: ClientIdentitySettings,
     #[serde(default)]
@@ -375,9 +412,22 @@ impl Settings {
     }
 }
 
+fn origin_is_loopback(origin: &Url) -> bool {
+    match origin.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    }
+}
+
 impl ApiSettings {
     pub fn insecure_development(&self) -> bool {
-        self.allow_insecure_loopback && self.public_origin.scheme() == "http"
+        if self.public_origin.scheme() != "http" {
+            return false;
+        }
+        self.allow_insecure_http
+            || (self.allow_insecure_loopback && origin_is_loopback(&self.public_origin))
     }
     pub fn validate(&self) -> Result<(), SettingsError> {
         let origin = &self.public_origin;
@@ -391,12 +441,7 @@ impl ApiSettings {
         {
             return Err(SettingsError("Invalid trusted client identity policy"));
         }
-        let origin_loopback = match origin.host() {
-            Some(url::Host::Domain("localhost")) => true,
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            _ => false,
-        };
+        let origin_loopback = origin_is_loopback(origin);
         if origin.path() != "/"
             || origin.query().is_some()
             || origin.fragment().is_some()
@@ -411,8 +456,30 @@ impl ApiSettings {
                 "Development exception requires loopback bind and origin",
             ));
         }
+        if self.auth_methods.is_empty() {
+            return Err(SettingsError(
+                "At least one authentication method is required",
+            ));
+        }
+        let mut methods = std::collections::HashSet::new();
+        if !self
+            .auth_methods
+            .iter()
+            .all(|method| methods.insert(*method))
+        {
+            return Err(SettingsError("Authentication methods must be unique"));
+        }
+        if self.auth_methods.contains(&AuthMethod::Passkey)
+            && self.insecure_development()
+            && !origin_loopback
+        {
+            return Err(SettingsError(
+                "Passkeys require an HTTPS public origin or a loopback development origin",
+            ));
+        }
         if origin.scheme() != "https"
-            && !(self.allow_insecure_loopback && origin.scheme() == "http" && origin_loopback)
+            && !(origin.scheme() == "http"
+                && (self.allow_insecure_http || (self.allow_insecure_loopback && origin_loopback)))
         {
             return Err(SettingsError("Public origin must use HTTPS"));
         }
@@ -584,11 +651,24 @@ mod tests {
             database: PathBuf::from("unused.sqlite"),
             invoice_key_file: PathBuf::from("unused.key"),
             allow_insecure_loopback: development,
+            allow_insecure_http: false,
+            auth_methods: default_auth_methods(),
             client_identity: Default::default(),
             reauth: ReauthPolicy::default(),
             limits: Limits::default(),
         }
     }
+    #[test]
+    fn insecure_http_flag_allows_a_lan_origin() {
+        let mut settings = api("http://10.10.2.100:4400", false);
+        settings.auth_methods = vec![AuthMethod::Password];
+        assert!(settings.validate().is_err());
+        assert!(!settings.insecure_development());
+        settings.allow_insecure_http = true;
+        assert!(settings.validate().is_ok());
+        assert!(settings.insecure_development());
+    }
+
     #[test]
     fn public_origin_never_inherits_security_from_bind() {
         assert!(api("https://manager.example.invalid", false)

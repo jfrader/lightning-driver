@@ -45,6 +45,7 @@ struct Bootstrap {
     login_available: bool,
     passkey_login_available: bool,
     nostr_login_available: bool,
+    password_login_available: bool,
     enrollment_available: bool,
     public_origin: String,
     rp_id: String,
@@ -59,6 +60,12 @@ struct EnrollmentStart {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordLogin {
+    password: String,
+}
 
 #[derive(Serialize)]
 struct PublicPolicy {
@@ -262,6 +269,7 @@ pub fn configure(config: &mut web::ServiceConfig) {
                 }),
         )
         .route("/auth/bootstrap", web::get().to(bootstrap))
+        .route("/auth/password", web::post().to(password_login))
         .route("/auth/passkey/start", web::post().to(start_login))
         .route("/auth/nostr/start", web::post().to(start_nostr))
         .route("/auth/nostr/finish", web::post().to(finish_nostr))
@@ -304,7 +312,9 @@ async fn bootstrap(
         login_available: state.manager.login_available().await?,
         passkey_login_available: state.manager.passkey_login_available().await?,
         nostr_login_available: state.manager.nostr_login_available().await?,
-        enrollment_available: application.journal.enrollment_available(Utc::now()).await?,
+        password_login_available: state.manager.password_login_available().await?,
+        enrollment_available: state.manager.passkey_enabled()
+            && application.journal.enrollment_available(Utc::now()).await?,
         public_origin: state.settings.public_origin.origin().ascii_serialization(),
         rp_id: state.settings.rp_id.clone(),
     };
@@ -393,6 +403,23 @@ async fn finish_login(
         state
             .manager
             .finish_login(&context, body.into_inner(), Utc::now())
+            .await?,
+    )
+}
+
+async fn password_login(
+    request: HttpRequest,
+    application: web::Data<crate::state::ApplicationState>,
+    body: web::Json<PasswordLogin>,
+) -> Result<HttpResponse, ApiError> {
+    let state = &application.auth;
+    let context = state.context(&request, false, true).await?;
+    state.admit_start(&request)?;
+    let password = Zeroizing::new(body.into_inner().password);
+    state.completed(
+        state
+            .manager
+            .password_login(&context, password, Utc::now())
             .await?,
     )
 }
@@ -502,12 +529,18 @@ async fn public_policy(
 mod tests {
     use super::*;
     use actix_web::{http::StatusCode, test};
-    use lightning_client::settings::Limits;
+    use lightning_client::settings::{default_auth_methods, AuthMethod, Limits};
     use serde_json::{json, Value};
     use webauthn_authenticator_rs::{softpasskey::SoftPasskey, WebauthnAuthenticator};
     use webauthn_rs::prelude::CreationChallengeResponse;
 
     async fn state() -> (tempfile::TempDir, crate::state::ApplicationState) {
+        state_with(default_auth_methods()).await
+    }
+
+    async fn state_with(
+        auth_methods: Vec<AuthMethod>,
+    ) -> (tempfile::TempDir, crate::state::ApplicationState) {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -520,6 +553,8 @@ mod tests {
             database: directory.path().join("auth.sqlite"),
             invoice_key_file: directory.path().join("unused.key"),
             allow_insecure_loopback: false,
+            allow_insecure_http: false,
+            auth_methods,
             client_identity: Default::default(),
             reauth: ReauthPolicy::default(),
             limits: Limits::default(),
@@ -546,6 +581,72 @@ mod tests {
             object.insert("clientExtensionResults".into(), extensions);
         }
         value
+    }
+
+    #[actix_web::test]
+    async fn password_login_creates_a_password_session_and_rejects_wrong_passwords() {
+        use argon2::{
+            password_hash::{PasswordHasher, SaltString},
+            Argon2,
+        };
+        let (_directory, state) = state_with(vec![AuthMethod::Password]).await;
+        let salt = SaltString::generate(&mut rand::rngs::OsRng);
+        let hash = Argon2::default()
+            .hash_password(b"correct horse battery", &salt)
+            .unwrap()
+            .to_string();
+        state
+            .journal
+            .set_password_hash(hash, Utc::now())
+            .await
+            .unwrap();
+        let app = test::init_service(crate::app::application(state.clone())).await;
+
+        let bootstrap = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/auth/bootstrap")
+                .insert_header((header::HOST, "manager.example.invalid"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(bootstrap.status(), StatusCode::OK);
+        let preauth = bootstrap
+            .response()
+            .cookies()
+            .find(|cookie| cookie.name() == PREAUTH_COOKIE)
+            .map(|cookie| cookie.value().to_string())
+            .unwrap();
+        let body: Value = test::read_body_json(bootstrap).await;
+        assert_eq!(body["password_login_available"], true);
+        assert_eq!(body["passkey_login_available"], false);
+        assert_eq!(body["nostr_login_available"], false);
+        let csrf = body["csrf_token"].as_str().unwrap().to_string();
+
+        let login = |password: &str| {
+            test::TestRequest::post()
+                .uri("/api/v1/auth/password")
+                .insert_header((header::HOST, "manager.example.invalid"))
+                .insert_header((header::ORIGIN, "https://manager.example.invalid"))
+                .insert_header(("X-CSRF-Token", csrf.clone()))
+                .cookie(Cookie::new(PREAUTH_COOKIE, preauth.clone()))
+                .set_json(json!({"password": password}))
+                .to_request()
+        };
+        let wrong = test::call_service(&app, login("wrong wrong wrong")).await;
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        let good = test::call_service(&app, login("correct horse battery")).await;
+        assert_eq!(good.status(), StatusCode::OK);
+        let session = good
+            .response()
+            .cookies()
+            .find(|cookie| cookie.name() == SESSION_COOKIE)
+            .map(|cookie| cookie.value().to_string())
+            .unwrap();
+        assert!(!session.is_empty());
+        let body: Value = test::read_body_json(good).await;
+        assert_eq!(body["auth_method"], "password");
+        assert_eq!(body["authenticated"], true);
     }
 
     #[actix_web::test]

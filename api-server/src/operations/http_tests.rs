@@ -58,6 +58,8 @@ impl HttpFixture {
                 database: directory.path().join("journal.sqlite"),
                 invoice_key_file: directory.path().join("invoice.key"),
                 allow_insecure_loopback: false,
+                allow_insecure_http: false,
+                auth_methods: lightning_client::settings::default_auth_methods(),
                 client_identity: Default::default(),
                 reauth: ReauthPolicy::default(),
                 limits: Limits::default(),

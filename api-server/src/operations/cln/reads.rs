@@ -547,7 +547,11 @@ pub(super) fn channels(open: &Value, closed: &Value, max: usize) -> Result<Colle
     Ok(bounded(items, max, truncated))
 }
 
-pub(super) fn transactions(value: &Value, max: usize) -> Result<Collection<Transaction>> {
+pub(super) fn transactions(
+    value: &Value,
+    max: usize,
+    tip: Option<u64>,
+) -> Result<Collection<Transaction>> {
     let rows = array(value, "transactions")?;
     require_budget(rows, max)?;
     let mut items = Vec::new();
@@ -557,6 +561,16 @@ pub(super) fn transactions(value: &Value, max: usize) -> Result<Collection<Trans
         if !ids.insert(txid.clone()) {
             return Err(invalid());
         }
+        let blockheight = uint(row, "blockheight")?;
+        let confirmations = match blockheight {
+            // Height zero means "not currently in a block", which is not a mempool proof.
+            Some(0) => Some(Decimal::ZERO),
+            Some(height) => tip
+                .and_then(|tip| tip.checked_sub(height))
+                .and_then(|depth| depth.checked_add(1))
+                .and_then(|count| Decimal::new(count).ok()),
+            None => None,
+        };
         let mut outputs = Vec::new();
         for output in array(row, "outputs")? {
             let index = uint(output, "index")?
@@ -581,8 +595,8 @@ pub(super) fn transactions(value: &Value, max: usize) -> Result<Collection<Trans
             direction: Direction::Unknown,
             amount_sat: None,
             fee_sat: None,
-            confirmations: None,
-            block_height: uint(row, "blockheight")?
+            confirmations,
+            block_height: blockheight
                 .filter(|n| *n > 0)
                 .and_then(|n| Decimal::new(n).ok()),
             occurred_at: None,

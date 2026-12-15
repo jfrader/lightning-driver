@@ -1,6 +1,6 @@
 use super::*;
 use lightning_client::{
-    money::Sat,
+    money::{Decimal, Sat},
     settings::{Limits, NodeSettings},
 };
 use std::{os::unix::fs::PermissionsExt, time::Duration};
@@ -563,18 +563,64 @@ fn peers_channels_transactions_and_fees_preserve_unknowns() {
         .find(|c| c.state == ChannelState::Closed)
         .unwrap();
     assert_eq!(closed.close_type, Some(CloseType::Unknown));
-    let txs = reads::transactions(&fixture["listtransactions"], 100).unwrap();
+    let txs = reads::transactions(&fixture["listtransactions"], 100, Some(120)).unwrap();
     let tx = &txs.items[0];
     assert_eq!(tx.amount_sat, None);
     assert_eq!(tx.fee_sat, None);
     assert_eq!(tx.occurred_at, None);
-    assert_eq!(tx.confirmations, None);
+    assert_eq!(tx.confirmations, Some(Decimal::ZERO));
     assert_eq!(tx.block_height, None);
     assert_eq!(tx.direction, Direction::Unknown);
     assert_eq!(tx.outputs[0].amount_sat, Sat(decimal(2)));
     assert!(!serde_json::to_string(tx).unwrap().contains("RAW_TX_CANARY"));
     let fees = reads::fees(&fixture["feerates"], "synthetic", now()).unwrap();
     assert!(fees.economy.is_none() && fees.normal.is_none() && fees.priority.is_none());
+}
+
+#[test]
+fn transaction_confirmations_follow_the_observed_tip_without_inventing() {
+    let row = |tag: &str, height: u64| {
+        json!({
+            "hash": tag.repeat(32),
+            "blockheight": height,
+            "outputs": [{"index": 0, "amount_msat": 1000}],
+        })
+    };
+    let value = json!({"transactions": [
+        row("11", 120),
+        row("22", 110),
+        row("33", 0),
+        row("44", 130),
+    ]});
+    let txs = reads::transactions(&value, 100, Some(120)).unwrap();
+    let tx = |prefix: &str| {
+        txs.items
+            .iter()
+            .find(|tx| tx.txid.starts_with(prefix))
+            .unwrap()
+    };
+    assert_eq!(tx("11").confirmations, Some(Decimal::new(1).unwrap()));
+    assert_eq!(tx("22").confirmations, Some(Decimal::new(11).unwrap()));
+    assert_eq!(tx("33").confirmations, Some(Decimal::ZERO));
+    assert_eq!(tx("33").block_height, None);
+    assert_eq!(tx("44").confirmations, None);
+    assert_eq!(tx("44").block_height, Some(Decimal::new(130).unwrap()));
+
+    let unknown = reads::transactions(&value, 100, None).unwrap();
+    assert!(unknown
+        .items
+        .iter()
+        .filter(|tx| tx.block_height.is_some())
+        .all(|tx| tx.confirmations.is_none()));
+    assert_eq!(
+        unknown
+            .items
+            .iter()
+            .find(|tx| tx.txid.starts_with("33"))
+            .unwrap()
+            .confirmations,
+        Some(Decimal::ZERO)
+    );
 }
 
 #[test]
@@ -1436,7 +1482,7 @@ async fn real_dispatch_evidence_transitions_emit_frozen_operation_projections() 
     {
         emit(&format!("channel-{i}"), "Channel", row);
     }
-    for row in reads::transactions(&fixture["listtransactions"], 100)
+    for row in reads::transactions(&fixture["listtransactions"], 100, Some(120))
         .unwrap()
         .items
     {

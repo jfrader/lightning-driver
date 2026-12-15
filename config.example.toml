@@ -9,6 +9,11 @@ database = "manager.sqlite"
 # Created with mode 0600 on first serve if absent.
 invoice_key_file = "pending-invoice.key"
 allow_insecure_loopback = false
+# Explicit opt-in for a plaintext HTTP public origin. The API listener still binds loopback;
+# a same-host UI proxy serves it. Use only on a trusted LAN, never on the public internet.
+# allow_insecure_http = false
+# Defaults to passkey and Nostr. Use ["password"] for a password-only deployment.
+# auth_methods = ["passkey", "nostr"]
 
 [api.reauth]
 mode = "every_operation"

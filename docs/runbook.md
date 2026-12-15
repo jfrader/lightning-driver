@@ -20,7 +20,7 @@ The API writes JSON Lines to stderr: one object and newline per event. Every obj
 | `read_failure` | `node_id`, `surface`, `error_code`, `stale` |
 | `operation_transition` | `operation_id`, `kind`, `from` (null for creation), `to`, `stage`, `outcome` |
 | `reconciliation` | `operation_id`, `attempt`, `next_delay_seconds` (null on exhaustion), `exhausted` |
-| `auth` | `method` (`passkey`/`nostr`), `action` (`sign_in`, `enroll`, `link`, `unlink`, `sign_out`, `challenge`), `outcome` (`success`/`failure`) |
+| `auth` | `method` (`passkey`/`nostr`/`password`), `action` (`sign_in`, `enroll`, `link`, `unlink`, `sign_out`, `challenge`), `outcome` (`success`/`failure`) |
 | `rate_limited` | `scope` (`api`), `retry_after_seconds` (same delay as the HTTP response) |
 | `instance_lock` | `outcome` (`acquired`/`failure`) |
 
@@ -55,6 +55,23 @@ journalctl -u lightning-driver-api.service -o cat --no-pager |
 2. Do not remove `<database>.serve.lock` while a process may hold it: deleting it can permit two writers. The OS releases the lock when its owner exits; the empty file can remain.
 3. If no process owns it, check the lock file's ownership, mode, file type and link count. Fix ownership/permissions only after stopping the service. Do not replace it with a symlink.
 4. SQLite contention can surface as `storage_unavailable` (startup or API response); the API does not distinguish a busy DB from other protected-storage failures in logs. Let an in-progress host enrollment/recovery command finish. Find other processes using the database. Keep it on local persistent storage, not NFS. Never delete the database, WAL or SHM files to clear a lock.
+
+## Password sign-in
+
+Set or replace the operator password (Argon2id, at least 12 bytes) while the API may be serving:
+
+```sh
+sudo -u lightning-driver-api "$API" auth set-password --config "$CONFIG"
+```
+
+The command prompts twice and stores only the hash in the journal; stdout carries no secret. Existing
+sessions are not revoked. To revoke them, use `auth recovery` and enroll again. The password method
+must be listed in `api.auth_methods` (for a password-only deployment,
+`auth_methods = ["password"]`).
+
+A plain HTTP LAN origin requires `allow_insecure_http = true`, an exact `public_origin`/`rp_id`, and a
+same-host UI proxy; the API listener stays on loopback. In that mode cookies are not `Secure` and
+WebAuthn is unavailable, so passkeys cannot be enabled. Treat the origin as trusted-LAN only.
 
 ## Enrollment and recovery
 

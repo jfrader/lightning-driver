@@ -228,6 +228,35 @@ impl Journal {
         .map_err(|_| JournalError::Storage)?
     }
 
+    pub async fn set_password_hash(
+        &self,
+        hash: String,
+        now: DateTime<Utc>,
+    ) -> Result<(), JournalError> {
+        self.run(move |connection| {
+            connection.execute(
+                "INSERT INTO password_auth(singleton,hash,updated_at) VALUES(1,?1,?2)
+                 ON CONFLICT(singleton) DO UPDATE SET hash=excluded.hash, updated_at=excluded.updated_at",
+                params![hash, now.timestamp()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn password_hash(&self) -> Result<Option<String>, JournalError> {
+        self.run(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT hash FROM password_auth WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
     pub async fn authentication(&self) -> Result<(Uuid, i64), JournalError> {
         self.run(|connection| {
             let (id, generation): (String, i64) = connection.query_row(

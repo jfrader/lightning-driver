@@ -34,6 +34,8 @@ uuid = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 rand = "0.8"
+argon2 = "0.5"
+rpassword = "7"
 chacha20poly1305 = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 subtle = "2"

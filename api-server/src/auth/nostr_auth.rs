@@ -190,7 +190,7 @@ fn identity(pubkey: String, now: DateTime<Utc>) -> Result<NostrIdentity, AuthErr
 
 impl AuthManager {
     pub async fn nostr_login_available(&self) -> Result<bool, AuthError> {
-        Ok(self.journal.credential_counts().await?.1 > 0)
+        Ok(self.nostr_enabled() && self.journal.credential_counts().await?.1 > 0)
     }
 
     pub async fn start_nostr(
@@ -199,6 +199,9 @@ impl AuthManager {
         request: NostrStart,
         now: DateTime<Utc>,
     ) -> Result<NostrChallenge, AuthError> {
+        if !self.nostr_enabled() {
+            return Err(AuthError::Authentication);
+        }
         let action = crate::observability::AuthAction::nostr(&request.purpose);
         self.start_nostr_inner(context, request, now)
             .await
@@ -364,6 +367,9 @@ impl AuthManager {
         finish: NostrFinish,
         now: DateTime<Utc>,
     ) -> Result<NostrOutcome, AuthError> {
+        if !self.nostr_enabled() {
+            return Err(AuthError::Authentication);
+        }
         let (purpose, key, session) = self.verify_nostr(context, finish, None, now).await?;
         match purpose.as_str() {
             "login" | "enrollment" => Ok(NostrOutcome::Session(session.ok_or(AuthError::Storage)?)),
@@ -503,7 +509,13 @@ impl AuthManager {
                 if let Err(error) = SessionStore::admit(&tx, generation, manager.limits.max_sessions, now, &live_keys) {
                     return Ok(Err(error));
                 }
-                let mut session = manager.build_context(now, generation, true, context.identity);
+                let mut session = manager.build_context(
+                    now,
+                    generation,
+                    true,
+                    context.identity,
+                    Some(super::AuthMethod::Nostr),
+                );
                 session.context.nostr_pubkey = Some(key.clone());
                 Some(session)
             } else { None };
@@ -564,6 +576,9 @@ impl AuthManager {
         operation: &Operation,
         now: DateTime<Utc>,
     ) -> Result<NostrAuthorizationStart, AuthError> {
+        if !self.nostr_enabled() {
+            return Err(AuthError::Authentication);
+        }
         if context.nostr_pubkey.is_none() {
             return Err(AuthError::Authentication);
         }
