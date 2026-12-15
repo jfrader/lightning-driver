@@ -196,7 +196,7 @@ impl ClnAdapter {
                     // outpoint such as `txid:0` is rejected with -32602. `Channel::id` is
                     // the CLN channel id when the node reports one.
                     facts.close_target = Some(channel.id.clone());
-                    facts.close_peer = Some(channel.peer_pubkey.clone());
+                    facts.close_peer = channel.peer_pubkey.clone();
                 }
             }
         }

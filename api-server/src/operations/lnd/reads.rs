@@ -336,14 +336,14 @@ fn channel(
     let p = point(r, "channel_point")?;
     Ok(Channel {
         id: p.clone(),
-        peer_pubkey: pubkey(
+        peer_pubkey: Some(pubkey(
             r,
             if closed {
                 "remote_pubkey"
             } else {
                 "remote_node_pub"
             },
-        )?,
+        )?),
         funding_outpoint: Some(p),
         short_channel_id: optional_text(r, "chan_id")?.filter(|s| s != "0"),
         state,

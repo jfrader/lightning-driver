@@ -14,7 +14,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 ROOT = Path(__file__).resolve().parents[1]
 FROZEN = {
-    "api-server/openapi.json": "1dcd7501b415e1a8cad097d1376f15d334fa725045ebd98c937ccb357a890af7",
+    "api-server/openapi.json": "60fab9d604f850a63b7543401cc4f982717d2aebbc36ae46dc14cd198b9ca0dc",
     "api-server/tests/fixtures/api-examples.json": "e5af66a0b8ba6f390eb86a247a763800cd173034fd166ae8f2c0b0ae7c5c86f9",
 }
 KINDS = {
@@ -31,8 +31,21 @@ def validator(contract, name):
     )
 
 
+def validate_channel_peer(contract, page):
+    schema = validator(contract, "ChannelsPage")
+    channels = deepcopy(page)
+    channel = channels["items"][0]
+    channel["peer_pubkey"] = None
+    schema.validate(channels)
+    channel["peer_pubkey"] = "invalid"
+    assert not schema.is_valid(channels)
+    del channel["peer_pubkey"]
+    assert not schema.is_valid(channels)
+
+
 def validate_examples(contract):
     fixtures = json.loads((ROOT / "api-server/tests/fixtures/api-examples.json").read_text())["fixtures"]
+    validate_channel_peer(contract, fixtures["channels_page"]["value"])
     for name, fixture in fixtures.items():
         errors = list(validator(contract, fixture["schema"]).iter_errors(fixture["value"]))
         assert not errors, (name, [error.message for error in errors])

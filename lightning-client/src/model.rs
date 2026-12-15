@@ -632,7 +632,7 @@ pub struct Peer {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Channel {
     pub id: String,
-    pub peer_pubkey: String,
+    pub peer_pubkey: Option<String>,
     pub funding_outpoint: Option<String>,
     pub short_channel_id: Option<String>,
     pub state: ChannelState,

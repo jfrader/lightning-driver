@@ -465,7 +465,6 @@ pub(super) fn channels(open: &Value, closed: &Value, max: usize) -> Result<Colle
     require_budget(open, max)?;
     require_budget(closed, max)?;
     let mut items = Vec::new();
-    let mut truncated = false;
     let mut ids = BTreeSet::new();
     for (rows, is_closed) in [(open, false), (closed, true)] {
         for row in rows {
@@ -475,15 +474,10 @@ pub(super) fn channels(open: &Value, closed: &Value, max: usize) -> Result<Colle
                 Some(_) => Some(hash(row, "channel_id")?),
             };
             let Some(id) = id else {
-                truncated = true;
                 continue;
             };
             if !ids.insert(id.clone()) {
                 return Err(invalid());
-            }
-            if row.get("peer_id").is_none_or(Value::is_null) {
-                truncated = true;
-                continue;
             }
             let (state, backend_state) = if is_closed {
                 (ChannelState::Closed, "closed")
@@ -521,7 +515,10 @@ pub(super) fn channels(open: &Value, closed: &Value, max: usize) -> Result<Colle
             )?;
             items.push(Channel {
                 id,
-                peer_pubkey: pubkey(row, "peer_id")?,
+                peer_pubkey: match row.get("peer_id") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(pubkey(row, "peer_id")?),
+                },
                 funding_outpoint,
                 short_channel_id: optional_text(row, "short_channel_id")?,
                 state,
@@ -544,7 +541,7 @@ pub(super) fn channels(open: &Value, closed: &Value, max: usize) -> Result<Colle
         }
     }
     items.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(bounded(items, max, truncated))
+    Ok(bounded(items, max, false))
 }
 
 pub(super) fn transactions(

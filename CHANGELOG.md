@@ -24,6 +24,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Docker installation with persistent state and optional Caddy HTTPS, plus a
   copyable single-service systemd unit for hosts without Docker.
 
+### Fixed
+
+- CLN channels with an unknown peer now appear with `peer_pubkey: null`
+  instead of causing the channel list to be marked incomplete.
+
 ## [1.0.0]
 
 ### Added

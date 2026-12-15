@@ -256,7 +256,7 @@ impl<T: Wire> LndAdapter<T> {
                 }) {
                     if matches!(c.state, ChannelState::Active | ChannelState::Inactive) {
                         facts.close_target = c.funding_outpoint.clone();
-                        facts.close_peer = Some(c.peer_pubkey.clone());
+                        facts.close_peer = c.peer_pubkey.clone();
                     }
                 }
             }

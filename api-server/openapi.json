@@ -3566,7 +3566,14 @@
             "maxLength": 200
           },
           "peer_pubkey": {
-            "$ref": "#/components/schemas/Pubkey"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Pubkey"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "funding_outpoint": {
             "type": [
