@@ -538,6 +538,44 @@ fn invoices_use_signed_timestamp_and_strip_preimages() {
     }
 }
 #[test]
+fn channels_keep_unknown_peers_and_truncate_only_at_the_combined_cap() {
+    let open = json!({"channels":[{
+        "channel_id":"a".repeat(64), "peer_id":null, "state":"OPENINGD"
+    }]});
+    let mut closed = json!({"closedchannels":[{
+        "funding_txid":"b".repeat(64), "funding_outnum":1
+    }]});
+    let channels = reads::channels(&open, &closed, 2).unwrap();
+    assert!(!channels.truncated);
+    assert_eq!(channels.items.len(), 2);
+    assert_eq!(channels.items[1].id, format!("{}:1", "b".repeat(64)));
+    for channel in &channels.items {
+        assert_eq!(channel.peer_pubkey, None);
+        let encoded = serde_json::to_value(channel).unwrap();
+        assert_eq!(encoded.get("peer_pubkey"), Some(&Value::Null));
+    }
+
+    let capped = reads::channels(&open, &closed, 1).unwrap();
+    assert!(capped.truncated);
+    assert_eq!(capped.items.len(), 1);
+
+    closed["closedchannels"][0]["peer_id"] = json!("invalid");
+    assert!(reads::channels(&open, &closed, 2).is_err());
+}
+
+#[test]
+fn channels_skip_rows_without_an_id_or_outpoint_without_truncating() {
+    let channels = reads::channels(
+        &json!({"channels":[]}),
+        &json!({"closedchannels":[{"peer_id":peer()}]}),
+        1,
+    )
+    .unwrap();
+    assert!(channels.items.is_empty());
+    assert!(!channels.truncated);
+}
+
+#[test]
 fn peers_channels_transactions_and_fees_preserve_unknowns() {
     let fixture = fixture();
     let peers = reads::peers(&fixture["listpeers"], 100).unwrap();
@@ -555,6 +593,7 @@ fn peers_channels_transactions_and_fees_preserve_unknowns() {
         .iter()
         .find(|c| c.state == ChannelState::Active)
         .unwrap();
+    assert_eq!(open.peer_pubkey, Some(peer()));
     assert_eq!(open.capacity_sat, Some(Sat(decimal(3))));
     assert_eq!(open.remote_msat, Some(Msat(decimal(1999))));
     let closed = channels
