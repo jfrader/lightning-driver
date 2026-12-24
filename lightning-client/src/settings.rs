@@ -660,7 +660,7 @@ mod tests {
     }
     #[test]
     fn insecure_http_flag_allows_a_lan_origin() {
-        let mut settings = api("http://10.10.2.100:4400", false);
+        let mut settings = api("http://192.168.1.10:4400", false);
         settings.auth_methods = vec![AuthMethod::Password];
         assert!(settings.validate().is_err());
         assert!(!settings.insecure_development());
