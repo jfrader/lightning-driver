@@ -223,8 +223,8 @@ A plain HTTP origin on a trusted LAN is an explicit opt-in:
 ```toml
 [api]
 bind = "127.0.0.1:8080"
-public_origin = "http://10.10.2.100:4400"
-rp_id = "10.10.2.100"
+public_origin = "http://192.168.1.10:4400"
+rp_id = "192.168.1.10"
 allow_insecure_http = true
 auth_methods = ["password"]
 ```
